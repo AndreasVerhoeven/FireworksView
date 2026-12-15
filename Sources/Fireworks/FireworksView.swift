@@ -1,0 +1,163 @@
+//
+//  FireworksView.swift
+//  Fireworks
+//
+//  Created by Andreas Verhoeven on 15/12/2026.
+//  Copyright © 2026 Andreas Verhoeven.
+//
+
+import MediaAccessibility
+import MetalKit
+import UIKit.UIGestureRecognizerSubclass
+
+/// An animated fireworks show for the background of a screen. It runs only while it is in a window. A tap on the empty background of the screen, or on the navigation bar, launches a shell.
+public final class FireworksView: MTKView {
+	/// Whether the fireworks may show. They do not show with Reduce Motion or Dim Flashing Lights on, because they move and flash.
+	public static var isAllowed: Bool {
+		if UIAccessibility.isReduceMotionEnabled == true { return false }
+
+		if #available(iOS 16.4, *) {
+			return MADimFlashingLightsEnabled() == false
+		} else {
+			return true
+		}
+	}
+
+	public init() {
+		super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
+
+		isUserInteractionEnabled = false
+		isOpaque = true
+		backgroundColor = .black
+		preferredFramesPerSecond = 60
+		renderer = FireworksRenderer(view: self)
+		isPaused = true
+	}
+
+	// MARK: - Privates
+
+	/// It is `nil` when the device has no Metal, and the view stays black then.
+	private var renderer: FireworksRenderer?
+
+	private lazy var tapObserver: TapObserver = {
+		let observer = TapObserver()
+		observer.tapCallback = { [weak self] point in
+			self?.didTap(atWindowPoint: point)
+		}
+		return observer
+	}()
+
+	private func didTap(atWindowPoint point: CGPoint) {
+		guard
+			let window,
+			isBackground(window.hitTest(point, with: nil))
+		else {
+			return
+		}
+
+		renderer?.launchShell(at: convert(point, from: window), in: self)
+	}
+
+	/// Whether a view is the empty background of the screen: the view that this view is the background of, or the navigation bar, and not something on them that takes taps.
+	private func isBackground(_ view: UIView?) -> Bool {
+		var current = view
+		while let candidate = current {
+			if candidate is UIControl || candidate is UICollectionReusableView || candidate is UITabBar {
+				return false
+			}
+
+			if candidate === superview || candidate is UINavigationBar {
+				return true
+			}
+
+			current = candidate.superview
+		}
+		return false
+	}
+
+	// MARK: - MTKView
+
+	@available(*, unavailable)
+	public required init(coder: NSCoder) {
+		fatalError("Unavailable")
+	}
+
+	// MARK: - UIView
+
+	public override func willMove(toWindow newWindow: UIWindow?) {
+		super.willMove(toWindow: newWindow)
+
+		window?.removeGestureRecognizer(tapObserver)
+	}
+
+	public override func didMoveToWindow() {
+		super.didMoveToWindow()
+
+		window?.addGestureRecognizer(tapObserver)
+		isPaused = (window == nil || renderer == nil)
+	}
+}
+
+// MARK: -
+
+private extension FireworksView {
+	/// Watches the touches on a window and never recognizes a gesture, so it cannot delay, cancel or block any touch. It tells where the screen was tapped.
+	final class TapObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
+		/// Called with the place of a tap, in the coordinates of the window.
+		var tapCallback: ((CGPoint) -> Void)?
+
+		init() {
+			super.init(target: nil, action: nil)
+
+			cancelsTouchesInView = false
+			delaysTouchesBegan = false
+			delaysTouchesEnded = false
+			delegate = self
+		}
+
+		// MARK: - Privates
+
+		private static let maximumTapDuration = TimeInterval(0.35)
+		private static let maximumTapTravel = CGFloat(14)
+
+		private var startPoint = CGPoint.zero
+		private var startTimestamp = TimeInterval(0)
+
+		// MARK: - UIGestureRecognizer
+
+		override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+			return false
+		}
+
+		override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+			return false
+		}
+
+		override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+			guard let touch = touches.first else { return }
+
+			startPoint = touch.location(in: view)
+			startTimestamp = touch.timestamp
+		}
+
+		override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+			if let touch = touches.first {
+				let point = touch.location(in: view)
+				if touch.timestamp - startTimestamp < Self.maximumTapDuration && hypot(point.x - startPoint.x, point.y - startPoint.y) < Self.maximumTapTravel {
+					tapCallback?(point)
+				}
+			}
+			state = .failed
+		}
+
+		override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+			state = .failed
+		}
+
+		// MARK: - UIGestureRecognizerDelegate
+
+		func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+			return true
+		}
+	}
+}
