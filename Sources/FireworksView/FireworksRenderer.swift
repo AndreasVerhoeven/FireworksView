@@ -1,6 +1,6 @@
 //
 //  FireworksRenderer.swift
-//  Fireworks
+//  FireworksView
 //
 //  Created by Andreas Verhoeven on 15/12/2026.
 //  Copyright © 2026 Andreas Verhoeven.

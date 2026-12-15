@@ -3,14 +3,14 @@
 import PackageDescription
 
 let package = Package(
-	name: "Fireworks",
+	name: "FireworksView",
 	platforms: [
 		.iOS(.v16),
 	],
 	products: [
-		.library(name: "Fireworks", targets: ["Fireworks"]),
+		.library(name: "FireworksView", targets: ["FireworksView"]),
 	],
 	targets: [
-		.target(name: "Fireworks"),
+		.target(name: "FireworksView"),
 	]
 )
