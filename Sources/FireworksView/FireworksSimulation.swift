@@ -9,7 +9,9 @@
 import Foundation
 import simd
 
-/// Plays an endless fireworks show: it schedules the shells, and moves the shells and the particles of their bursts.
+/// Plays an endless fireworks show: it schedules the shells, moves the shells, and makes the particles of their bursts.
+///
+/// Only the shells, the flashes and the birth of the particles are simulated here. The particles themselves live on the GPU (see `FireworksParticleSystem`), which moves them every frame, and which spawns the sparks that they shed, the stars that they split into and the pops that they die with.
 final class FireworksSimulation {
 	/// Matches `ParticleInstance` in `FireworksShaders`.
 	struct ParticleInstance {
@@ -23,9 +25,22 @@ final class FireworksSimulation {
 
 	static let maxParticles = 48_000
 	static let maxFlashes = 12
+	/// The most particles that the CPU can spawn in one frame. A burst has at most a few hundred.
+	static let maxSpawnsPerFrame = 4096
 
 	/// The amount of smoke in the air, from 0 to 1.
 	private(set) var smoke: Float = 0
+
+	/// What the GPU needs to know about the world to move the particles.
+	var particleEnvironment: ParticleEnvironment {
+		return ParticleEnvironment(
+			gravity: starGravity * burstScale,
+			burstScale: burstScale,
+			floorY: horizon - 0.02,
+			minimumX: -0.7,
+			maximumX: viewUnits.x + 0.7
+		)
+	}
 
 	/// - Parameter viewUnits: The size of the view, where 1 unit is the shorter side of the view.
 	func configure(viewUnits: SIMD2<Float>) {
@@ -37,9 +52,13 @@ final class FireworksSimulation {
 	func update(dt: Float) {
 		updateDirector(dt: dt)
 		updateShells(dt: dt)
-		updateParticles(dt: dt)
 		updateFlashes(dt: dt)
 		smoke = max(0, smoke - dt * 0.010)
+	}
+
+	/// A random number to seed the random numbers of the GPU for a frame.
+	func makeSeed() -> UInt32 {
+		return rng.uint32()
 	}
 
 	/// Launches a shell of a random type that bursts near a point, in world units. The point moves into the area where bursts look good.
@@ -54,64 +73,23 @@ final class FireworksSimulation {
 		launch(targetX: targetX, targetY: targetY, type: type, colors: colors(for: type))
 	}
 
-	/// Fills `out` with one instance for every visible element, and returns the number of instances.
-	func writeInstances(into out: UnsafeMutablePointer<ParticleInstance>, capacity: Int) -> Int {
-		var count = 0
-
-		for shell in shells where count < capacity {
-			out[count] = ParticleInstance(p0: shell.prev, p1: shell.pos, color: SIMD4(SIMD3<Float>(1.0, 0.82, 0.55) * 3.6, 1), radius: 0.0042, halo: 0.8)
-			count += 1
+	/// Fills `out` with one instance for every shell in the air, and returns the number of instances. The particles are drawn by the GPU.
+	func writeShellInstances(into out: UnsafeMutablePointer<ParticleInstance>, capacity: Int) -> Int {
+		let count = min(shells.count, capacity)
+		for index in 0..<count {
+			let shell = shells[index]
+			out[index] = ParticleInstance(p0: shell.prev, p1: shell.pos, color: SIMD4(SIMD3<Float>(1.0, 0.82, 0.55) * 3.6, 1), radius: 0.0042, halo: 0.8)
 		}
+		return count
+	}
 
-		for particle in particles {
-			if count >= capacity { break }
-
-			let fraction = particle.age / particle.life
-			var brightness: Float
-			var color = particle.color
-			var radius = particle.size
-			let halo: Float
-
-			switch particle.kind {
-				case .star:
-					let attack = min(1, particle.age * 28)
-					let decay: Float = fraction < 0.62 ? 1 : pow((1 - fraction) / 0.38, 1.6)
-					brightness = attack * decay
-					// A star is white-hot when it ignites.
-					let hot = exp(-particle.age * 7.5)
-					color = color * (1 + 0.25 * hot) + SIMD3(repeating: 0.7 * hot)
-					radius *= 1 + 0.45 * hot
-					if particle.flags.contains(.cooling) == true {
-						color = simd_mix(color, Pyro.ember, SIMD3(repeating: Self.smoothstep(0.45, 1.0, fraction)))
-					}
-					if particle.flags.contains(.strobe) == true {
-						let phase = (particle.age * particle.rate + particle.phase).truncatingRemainder(dividingBy: 1)
-						brightness *= phase < 0.26 ? 2.8 : 0.03
-					}
-					halo = 0.4
-
-				case .spark:
-					let remaining = 1 - fraction
-					brightness = min(1, particle.age * 40) * remaining * sqrt(remaining)
-					if particle.flags.contains(.cooling) == true {
-						color = simd_mix(color, Pyro.ember, SIMD3(repeating: Self.smoothstep(0.25, 1.0, fraction)))
-					}
-					halo = 0.18
-
-				case .flash:
-					let remaining = 1 - fraction
-					brightness = remaining * remaining
-					radius *= 0.5 + 0.9 * fraction
-					halo = 1.0
-			}
-
-			if particle.twinkle > 0 {
-				brightness *= 1 - particle.twinkle * (0.5 + 0.5 * sin(particle.age * particle.rate + particle.phase))
-			}
-
-			out[count] = ParticleInstance(p0: particle.prev, p1: particle.pos, color: SIMD4(color * brightness, 1), radius: radius, halo: halo)
-			count += 1
+	/// Moves the particles that were born since the last call into `out`, and returns how many. The GPU takes them from there.
+	func writeSpawns(into out: UnsafeMutablePointer<Particle>, capacity: Int) -> Int {
+		let count = min(pending.count, capacity)
+		if count > 0 {
+			pending.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: count) }
 		}
+		pending.removeAll(keepingCapacity: true)
 		return count
 	}
 
@@ -127,19 +105,15 @@ final class FireworksSimulation {
 	}
 
 	init() {
-		particles.reserveCapacity(Self.maxParticles)
+		pending.reserveCapacity(1024)
 	}
 
 	// MARK: - Privates
 
 	private static let referenceBurstRadius: Float = 0.40
 
-	private static func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
-		let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
-		return t * t * (3 - 2 * t)
-	}
-
-	private var particles = [Particle]()
+	/// The particles that were born since the last frame. The GPU takes them in `writeSpawns`.
+	private var pending = [Particle]()
 	private var shells = [Shell]()
 	private var flashes = [Flash]()
 	private var schedule = [Scheduled]()
@@ -202,133 +176,14 @@ final class FireworksSimulation {
 		}
 	}
 
-	private func updateParticles(dt: Float) {
-		let gravity = starGravity * burstScale
-		let minimumX: Float = -0.7
-		let maximumX = viewUnits.x + 0.7
-		let floorY = horizon - 0.02
-		var index = 0
-		while index < particles.count {
-			var particle = particles[index]
-			particle.age += dt
-
-			if particle.age >= particle.life {
-				if particle.flags.contains(.crackle) == true {
-					crackle(at: particle.pos)
-				}
-				removeParticle(at: index)
-				continue
-			}
-
-			particle.vel *= exp(-particle.drag * dt)
-			particle.vel.y -= gravity * particle.gravity * dt
-			particle.prev = particle.pos
-			particle.pos += particle.vel * dt
-
-			if particle.shed > 0 && particles.count < Self.maxParticles - 2000 {
-				particle.shedAccumulator += particle.shed * dt
-				while particle.shedAccumulator >= 1 {
-					particle.shedAccumulator -= 1
-					shedSpark(from: particle)
-				}
-			}
-
-			if particle.splitAt > 0 && particle.age >= particle.splitAt {
-				split(particle)
-				removeParticle(at: index)
-				continue
-			}
-
-			if particle.pos.y < floorY || particle.pos.x < minimumX || particle.pos.x > maximumX {
-				removeParticle(at: index)
-				continue
-			}
-
-			particles[index] = particle
-			index += 1
-		}
-	}
-
-	@inline(__always)
-	private func removeParticle(at index: Int) {
-		let last = particles.count - 1
-		if index != last { particles[index] = particles[last] }
-		particles.removeLast()
-	}
-
 	@inline(__always)
 	private func addParticle(_ particle: Particle) {
-		if particles.count < Self.maxParticles { particles.append(particle) }
+		if pending.count < Self.maxSpawnsPerFrame { pending.append(particle) }
 	}
 
 	private func addFlash(at position: SIMD2<Float>, color: SIMD3<Float>, radius: Float, decay: Float) {
 		if flashes.count >= Self.maxFlashes { flashes.removeFirst() }
 		flashes.append(Flash(pos: position, color: color, radius: radius, decay: decay))
-	}
-
-	private func shedSpark(from particle: Particle) {
-		let position = particle.prev + (particle.pos - particle.prev) * rng.float()
-		let velocity = particle.vel * 0.06 + rng.unitDisc() * (0.05 * burstScale)
-		var flags = particle.flags
-		flags.remove([.strobe, .crackle])
-		addParticle(Particle(
-			kind: .spark,
-			pos: position,
-			vel: velocity,
-			color: particle.color * 0.55,
-			life: particle.shedLife * rng.range(0.6, 1.4),
-			drag: 1.3,
-			size: particle.size * 0.42,
-			gravity: 1.0,
-			flags: flags,
-			twinkle: 0.55,
-			rate: rng.range(50, 130),
-			phase: rng.range(0, 6.28)
-		))
-	}
-
-	private func split(_ particle: Particle) {
-		let baseAngle = rng.range(0, .pi / 2)
-		let speed = 0.34 * burstScale
-		for index in 0..<4 {
-			let angle = baseAngle + Float(index) * (.pi / 2)
-			let direction = SIMD2<Float>(cos(angle), sin(angle))
-			addParticle(Particle(
-				kind: .star,
-				pos: particle.pos,
-				vel: particle.vel * 0.3 + direction * speed * rng.range(0.9, 1.1),
-				color: particle.splitColor,
-				life: rng.range(0.85, 1.15),
-				drag: 2.4,
-				size: particle.size * 0.9,
-				shed: 14,
-				shedLife: 0.4,
-				twinkle: 0.25,
-				rate: rng.range(30, 60),
-				phase: rng.range(0, 6.28)
-			))
-		}
-		addParticle(.flash(at: particle.pos, color: SIMD3(1, 0.95, 0.9) * 3, life: 0.10, size: 0.016 * burstScale))
-	}
-
-	private func crackle(at position: SIMD2<Float>) {
-		addParticle(.flash(at: position, color: SIMD3(1, 0.95, 0.85) * 4, life: 0.09, size: 0.011 * burstScale))
-		for _ in 0..<5 {
-			let angle = rng.range(0, 6.2832)
-			let velocity = SIMD2<Float>(cos(angle), sin(angle)) * rng.range(0.12, 0.42) * burstScale
-			addParticle(Particle(
-				kind: .spark,
-				pos: position,
-				vel: velocity,
-				color: SIMD3(1, 0.85, 0.6) * 2.2,
-				life: rng.range(0.18, 0.4),
-				drag: 3.0,
-				size: 0.0022,
-				twinkle: 0.4,
-				rate: 90,
-				phase: rng.range(0, 6.28)
-			))
-		}
 	}
 
 	private func launch(targetX: Float, targetY: Float, type: BurstType, colors: ShellColors) {
@@ -645,6 +500,10 @@ private extension FireworksSimulation {
 			state = seed
 		}
 
+		mutating func uint32() -> UInt32 {
+			return UInt32(truncatingIfNeeded: next() >> 32)
+		}
+
 		/// Uniform from 0 up to, but not including, 1.
 		mutating func float() -> Float {
 			return Float(next() >> 40) * (1.0 / 16_777_216.0)
@@ -701,7 +560,6 @@ private extension FireworksSimulation {
 		static let pink = SIMD3<Float>(1.00, 0.16, 0.48) * 2.6
 		static let white = SIMD3<Float>(1.00, 0.93, 0.85) * 2.6 // magnesium and aluminium
 		static let silver = SIMD3<Float>(0.80, 0.90, 1.00) * 2.6
-		static let ember = SIMD3<Float>(1.00, 0.16, 0.025) * 0.9
 
 		static let pairs: [(SIMD3<Float>, SIMD3<Float>)] = [
 			(red, red), (red, white), (red, pink), (blue, white), (blue, cyan),
@@ -772,92 +630,6 @@ private extension FireworksSimulation {
 		}
 	}
 
-	enum ParticleKind {
-		case star
-		case spark
-		case flash
-	}
-
-	struct ParticleFlags: OptionSet {
-		/// The particle fades toward ember red as it burns out.
-		static let cooling = ParticleFlags(rawValue: 1 << 0)
-		/// The particle blinks on and off.
-		static let strobe = ParticleFlags(rawValue: 1 << 1)
-		/// The particle pops when it dies.
-		static let crackle = ParticleFlags(rawValue: 1 << 2)
-
-		let rawValue: UInt8
-	}
-
-	struct Particle {
-		/// A short and bright flash of light.
-		static func flash(at position: SIMD2<Float>, color: SIMD3<Float>, life: Float, size: Float) -> Particle {
-			return Particle(kind: .flash, pos: position, vel: .zero, color: color, life: life, drag: 0, size: size, gravity: 0)
-		}
-
-		var pos: SIMD2<Float>
-		var prev: SIMD2<Float>
-		var vel: SIMD2<Float>
-		var color: SIMD3<Float>
-		var age: Float = 0
-		var life: Float
-		var drag: Float
-		var gravity: Float
-		var size: Float
-		var kind: ParticleKind
-		var flags: ParticleFlags
-		/// The number of sparks that it sheds in a second.
-		var shed: Float
-		var shedAccumulator: Float = 0
-		/// The mean life of the sparks that it sheds.
-		var shedLife: Float
-		/// The depth of the flicker, from 0 to 1.
-		var twinkle: Float
-		/// The frequency of the flicker, or of the strobe.
-		var rate: Float
-		var phase: Float
-		/// The age at which a crossette star splits. It is negative for any other particle.
-		var splitAt: Float
-		var splitColor: SIMD3<Float>
-
-		init(
-			kind: ParticleKind,
-			pos: SIMD2<Float>,
-			vel: SIMD2<Float>,
-			color: SIMD3<Float>,
-			life: Float,
-			drag: Float,
-			size: Float,
-			gravity: Float = 1,
-			flags: ParticleFlags = [],
-			shed: Float = 0,
-			shedLife: Float = 0.6,
-			twinkle: Float = 0,
-			rate: Float = 0,
-			phase: Float = 0,
-			splitAt: Float = -1,
-			splitColor: SIMD3<Float> = .zero
-		) {
-			self.kind = kind
-			self.pos = pos
-			self.prev = pos
-			self.vel = vel
-			self.color = color
-			self.life = life
-			self.drag = drag
-			self.size = size
-			self.gravity = gravity
-			self.flags = flags
-			self.shed = shed
-			self.shedLife = shedLife
-			self.twinkle = twinkle
-			self.rate = rate
-			self.phase = phase
-			self.splitAt = splitAt
-			self.splitColor = splitColor
-		}
-	}
-
 	struct Shell {
 		var pos: SIMD2<Float>
 		var prev: SIMD2<Float>
@@ -890,5 +662,90 @@ private extension FireworksSimulation {
 		var xMax: Float
 		var yMin: Float
 		var yMax: Float
+	}
+}
+
+// MARK: -
+
+extension FireworksSimulation {
+	/// What the GPU needs to know about the world to move the particles.
+	struct ParticleEnvironment {
+		/// The gravity on the stars, in units per second squared.
+		var gravity: Float
+		var burstScale: Float
+		/// Particles that fall below this height die.
+		var floorY: Float
+		/// Particles that leave this range die.
+		var minimumX: Float
+		var maximumX: Float
+	}
+
+	/// The kinds of particles, as the shader knows them.
+	enum ParticleKind: UInt32 {
+		case star = 0
+		case spark = 1
+		case flash = 2
+	}
+
+	/// The flags of a particle, as the shader knows them.
+	struct ParticleFlags: OptionSet {
+		/// The particle fades toward ember red as it burns out.
+		static let cooling = ParticleFlags(rawValue: 1 << 0)
+		/// The particle blinks on and off.
+		static let strobe = ParticleFlags(rawValue: 1 << 1)
+		/// The particle pops when it dies.
+		static let crackle = ParticleFlags(rawValue: 1 << 2)
+
+		let rawValue: UInt32
+	}
+
+	/// A particle at birth. The CPU only makes them: the GPU keeps them from there, in the same layout. Matches `Particle` in `FireworksShaders`.
+	struct Particle {
+		/// A short and bright flash of light.
+		static func flash(at position: SIMD2<Float>, color: SIMD3<Float>, life: Float, size: Float) -> Particle {
+			return Particle(kind: .flash, pos: position, vel: .zero, color: color, life: life, drag: 0, size: size, gravity: 0)
+		}
+
+		/// xy: the position, zw: the position of the last frame.
+		var posPrev: SIMD4<Float>
+		/// xy: the velocity, z: the age, w: the life.
+		var velAgeLife: SIMD4<Float>
+		/// xyz: the color, w: the size.
+		var colorSize: SIMD4<Float>
+		/// x: the drag, y: the gravity factor, z: the depth of the flicker (0 to 1), w: the frequency of the flicker or of the strobe.
+		var motion: SIMD4<Float>
+		/// x: the phase of the flicker, y: the number of sparks that it sheds in a second, z: the progress to the next spark, w: the mean life of the sparks that it sheds.
+		var shedding: SIMD4<Float>
+		/// xyz: the color of the stars that a crossette star splits into, w: the age at which it splits. It is negative for any other particle.
+		var splitting: SIMD4<Float>
+		/// x: the kind, y: the flags.
+		var meta: SIMD4<UInt32>
+
+		init(
+			kind: ParticleKind,
+			pos: SIMD2<Float>,
+			vel: SIMD2<Float>,
+			color: SIMD3<Float>,
+			life: Float,
+			drag: Float,
+			size: Float,
+			gravity: Float = 1,
+			flags: ParticleFlags = [],
+			shed: Float = 0,
+			shedLife: Float = 0.6,
+			twinkle: Float = 0,
+			rate: Float = 0,
+			phase: Float = 0,
+			splitAt: Float = -1,
+			splitColor: SIMD3<Float> = .zero
+		) {
+			posPrev = SIMD4(lowHalf: pos, highHalf: pos)
+			velAgeLife = SIMD4(vel.x, vel.y, 0, life)
+			colorSize = SIMD4(color, size)
+			motion = SIMD4(drag, gravity, twinkle, rate)
+			shedding = SIMD4(phase, shed, 0, shedLife)
+			splitting = SIMD4(splitColor, splitAt)
+			meta = SIMD4(kind.rawValue, flags.rawValue, 0, 0)
+		}
 	}
 }

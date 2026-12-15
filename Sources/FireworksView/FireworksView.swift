@@ -23,21 +23,37 @@ public final class FireworksView: MTKView {
 		}
 	}
 
+	/// Starts compiling the shaders in the background, so a `FireworksView` can start the moment it is on screen. This is optional: a view does it itself when there is no time to do it before, and doing it again costs nothing.
+	public static func prepare() {
+		FireworksGPU.prepare()
+	}
+
+	/// The view is black and paused until the shaders are compiled, which happens once for all views, in the background.
 	public init() {
-		super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
+		super.init(frame: .zero, device: nil)
 
 		isUserInteractionEnabled = false
 		isOpaque = true
 		backgroundColor = .black
 		preferredFramesPerSecond = 60
-		renderer = FireworksRenderer(view: self)
 		isPaused = true
+
+		FireworksGPU.load { [weak self] gpu in
+			self?.start(with: gpu)
+		}
 	}
 
 	// MARK: - Privates
 
-	/// It is `nil` when the device has no Metal, and the view stays black then.
+	/// It is `nil` until the shaders are compiled, and when the device has no Metal, and the view stays black then.
 	private var renderer: FireworksRenderer?
+
+	private func start(with gpu: FireworksGPU?) {
+		guard let gpu else { return }
+
+		renderer = FireworksRenderer(view: self, gpu: gpu)
+		isPaused = (window == nil || renderer == nil)
+	}
 
 	private lazy var tapObserver: TapObserver = {
 		let observer = TapObserver()
