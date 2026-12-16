@@ -33,9 +33,11 @@ public final class FireworksView: MTKView {
 
 	/// The view is black and paused until the shaders are compiled, which happens once for all views, in the background.
 	///
-	/// - Parameter colors: The colors of the stars, in the dark style. The show makes them glow, and skips colors that are almost black. The view uses its own classic colors when there are none.
-	public init(colors: [UIColor] = []) {
+	/// - Parameter colors: The colors of the stars, in the dark style, in the order of a rainbow: most shells show all colors from left to right, and now and then a shell is white or gold. The show makes the colors glow, and skips colors that are almost black. The view uses its own classic colors when there are none.
+	/// - Parameter allTypesEquallyLikely: Whether every type of shell is as likely as every other one. Otherwise the round types come more often than the special ones.
+	public init(colors: [UIColor] = [], allTypesEquallyLikely: Bool = false) {
 		self.colors = colors.compactMap { SIMD3<Float>(starColor: $0) }
+		self.allTypesEquallyLikely = allTypesEquallyLikely
 
 		super.init(frame: .zero, device: nil)
 
@@ -53,6 +55,7 @@ public final class FireworksView: MTKView {
 	// MARK: - Privates
 
 	private let colors: [SIMD3<Float>]
+	private let allTypesEquallyLikely: Bool
 
 	/// It is `nil` until the shaders are compiled, and when the device has no Metal, and the view stays black then.
 	private var renderer: FireworksRenderer?
@@ -60,7 +63,7 @@ public final class FireworksView: MTKView {
 	private func start(with gpu: FireworksGPU?) {
 		guard let gpu else { return }
 
-		renderer = FireworksRenderer(view: self, gpu: gpu, colors: colors)
+		renderer = FireworksRenderer(view: self, gpu: gpu, colors: colors, allTypesEquallyLikely: allTypesEquallyLikely)
 		isPaused = (window == nil || renderer == nil)
 	}
 

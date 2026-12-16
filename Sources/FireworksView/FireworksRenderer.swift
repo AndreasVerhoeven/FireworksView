@@ -13,7 +13,7 @@ import UIKit
 /// Draws the fireworks of a `FireworksSimulation` into an `MTKView`. It keeps the time and the show, and hands the frames to a `FireworksPipeline`, where the GPU does the work.
 final class FireworksRenderer: NSObject, MTKViewDelegate {
 	/// Fails when the device cannot make a command queue or the buffers.
-	init?(view: MTKView, gpu: FireworksGPU, colors: [SIMD3<Float>]) {
+	init?(view: MTKView, gpu: FireworksGPU, colors: [SIMD3<Float>], allTypesEquallyLikely: Bool) {
 		guard
 			let queue = gpu.device.makeCommandQueue(),
 			let pipeline = FireworksPipeline(gpu: gpu, framesInFlight: Self.framesInFlight)
@@ -23,7 +23,7 @@ final class FireworksRenderer: NSObject, MTKViewDelegate {
 
 		self.queue = queue
 		self.pipeline = pipeline
-		self.simulation = FireworksSimulation(colors: colors)
+		self.simulation = FireworksSimulation(colors: colors, allTypesEquallyLikely: allTypesEquallyLikely)
 
 		super.init()
 

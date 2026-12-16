@@ -69,7 +69,7 @@ final class FireworksSimulation {
 		let radius = Self.referenceBurstRadius * burstScale
 		let targetX = min(max(x, 0.05 * viewUnits.x), 0.95 * viewUnits.x)
 		let targetY = min(max(y, horizon + 0.25 * (viewUnits.y - horizon)), viewUnits.y - radius * 0.5)
-		let type = BurstType.random(using: &rng)
+		let type = BurstType.random(using: &rng, allEquallyLikely: allTypesEquallyLikely)
 		launch(targetX: targetX, targetY: targetY, type: type, colors: colors(for: type))
 		return true
 	}
@@ -105,9 +105,11 @@ final class FireworksSimulation {
 		return count
 	}
 
-	/// - Parameter colors: The colors of the stars, in linear HDR values. The show uses the colors of `Pyro` when there are none.
-	init(colors: [SIMD3<Float>] = []) {
+	/// - Parameter colors: The colors of the stars, in linear HDR values, in the order of a rainbow. Most shells show all of them from left to right, and now and then a shell is white or gold. The show uses the colors of `Pyro` when there are none.
+	/// - Parameter allTypesEquallyLikely: Whether every type of shell is as likely as every other one. Otherwise the round types come more often than the special ones.
+	init(colors: [SIMD3<Float>] = [], allTypesEquallyLikely: Bool = false) {
 		customColors = colors
+		self.allTypesEquallyLikely = allTypesEquallyLikely
 		pending.reserveCapacity(1024)
 	}
 
@@ -122,9 +124,12 @@ final class FireworksSimulation {
 	private static let maximumShellsForShow = 2
 	/// A tap waits while this many shells are in the air.
 	private static let maximumShellsForTaps = 6
+	/// With custom colors, the chance that a shell is white or gold, and not a rainbow.
+	private static let whiteOrGoldShellChance: Float = 0.12
 
 	/// The colors that were given to the show, in linear HDR values. The show uses the colors of `Pyro` when there are none.
 	private let customColors: [SIMD3<Float>]
+	private let allTypesEquallyLikely: Bool
 
 	/// The particles that were born since the last frame. The GPU takes them in `writeSpawns`.
 	private var pending = [Particle]()
@@ -242,19 +247,19 @@ final class FireworksSimulation {
 		switch type {
 			case .willow:
 				if hasCustomColors == false && rng.chance(0.35) == true { return ShellColors(a: Pyro.gold, b: Pyro.gold) }
-				if rng.chance(0.4) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
+				if hasCustomColors == false && rng.chance(0.4) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
 				return randomColors()
 
 			case .palm:
 				return (hasCustomColors == false && rng.chance(0.3) == true) ? ShellColors(a: Pyro.gold, b: Pyro.orange) : randomColors()
 
 			case .glitter:
-				if rng.chance(0.5) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
+				if hasCustomColors == false && rng.chance(0.5) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
 				if hasCustomColors == false && rng.chance(0.4) == true { return ShellColors(a: Pyro.gold, b: Pyro.yellow) }
 				return randomColors()
 
 			case .crackle:
-				if rng.chance(0.4) == true { return ShellColors(a: Pyro.white, b: Pyro.silver) }
+				if hasCustomColors == false && rng.chance(0.4) == true { return ShellColors(a: Pyro.white, b: Pyro.silver) }
 				if hasCustomColors == false && rng.chance(0.33) == true { return ShellColors(a: Pyro.gold, b: Pyro.white) }
 				return randomColors()
 
@@ -267,25 +272,26 @@ final class FireworksSimulation {
 		}
 	}
 
-	/// A pair from the curated pairs of the classic colors, or a custom color with white, with itself or with another custom color.
+	/// A pair from the curated pairs of the classic colors. With custom colors it is a shell with all of them, like a rainbow, and now and then a white or gold shell.
 	private func randomColors() -> ShellColors {
 		guard customColors.isEmpty == false else {
 			let pair = Pyro.pairs[Int(rng.float() * Float(Pyro.pairs.count)) % Pyro.pairs.count]
 			return ShellColors(a: pair.0, b: pair.1)
 		}
 
-		let index = Int(rng.float() * Float(customColors.count)) % customColors.count
-		let main = customColors[index]
-		switch rng.float() {
-			case ..<0.15:
-				return ShellColors(a: main, b: main)
+		guard rng.chance(Self.whiteOrGoldShellChance) == true else {
+			return ShellColors(a: SIMD3(repeating: 1), b: SIMD3(repeating: 1), stripes: customColors)
+		}
 
-			case ..<0.45:
-				return ShellColors(a: main, b: Pyro.white)
+		switch Int(rng.float() * 3) {
+			case 0:
+				return ShellColors(a: Pyro.gold, b: Pyro.gold)
+
+			case 1:
+				return ShellColors(a: Pyro.white, b: Pyro.silver)
 
 			default:
-				let step = 1 + Int(rng.float() * Float(max(customColors.count - 1, 1)))
-				return ShellColors(a: main, b: customColors[(index + step) % customColors.count])
+				return ShellColors(a: Pyro.gold, b: Pyro.white)
 		}
 	}
 
@@ -312,11 +318,19 @@ final class FireworksSimulation {
 			splitAt: Float = -1,
 			splitColor: SIMD3<Float> = .zero
 		) {
+			var starColor = color
+			if colors.stripes.isEmpty == false {
+				// The stripes lie as wide as the shell reaches, so a star ends up in the stripe above it.
+				let position = min(max(velocity.x / (0.88 * scale) * 0.5 + 0.5, 0), 1)
+				let stripe = min(Int(position * Float(colors.stripes.count)), colors.stripes.count - 1)
+				starColor = colors.stripes[stripe] * max(color.x, color.y, color.z)
+			}
+
 			addParticle(Particle(
 				kind: .star,
 				pos: center,
 				vel: velocity + inherit,
-				color: color,
+				color: starColor,
 				life: life,
 				drag: drag,
 				size: size ?? starSize,
@@ -328,7 +342,7 @@ final class FireworksSimulation {
 				rate: rate ?? rng.range(25, 70),
 				phase: rng.range(0, 6.28),
 				splitAt: splitAt,
-				splitColor: splitColor
+				splitColor: (splitAt >= 0 && colors.stripes.isEmpty == false ? starColor : splitColor)
 			))
 		}
 
@@ -457,7 +471,7 @@ final class FireworksSimulation {
 		lastLaunchXFraction = xFraction
 
 		let bounds = targetBounds()
-		let type = BurstType.random(using: &rng)
+		let type = BurstType.random(using: &rng, allEquallyLikely: allTypesEquallyLikely)
 		launch(
 			targetX: bounds.xMin + (bounds.xMax - bounds.xMin) * xFraction,
 			targetY: bounds.yMin + (bounds.yMax - bounds.yMin) * rng.range(0.05, 1.0),
@@ -470,8 +484,8 @@ final class FireworksSimulation {
 	private func targetBounds() -> TargetBounds {
 		let radius = Self.referenceBurstRadius * burstScale
 		let margin = min(radius * 0.75, viewUnits.x * 0.3)
-		let yMin = horizon + 0.50 * (viewUnits.y - horizon)
-		let yMax = max(yMin + 0.05, viewUnits.y - radius * 1.05)
+		let yMin = horizon + 0.60 * (viewUnits.y - horizon)
+		let yMax = max(yMin + 0.05, viewUnits.y - radius * 0.9)
 		return TargetBounds(xMin: margin, xMax: viewUnits.x - margin, yMin: yMin, yMax: yMax)
 	}
 }
@@ -559,6 +573,8 @@ private extension FireworksSimulation {
 		var a: SIMD3<Float>
 		/// The color of the inner shell or the pistil.
 		var b: SIMD3<Float>
+		/// The colors from left to right, for a shell that shows all of them, like a rainbow. A star takes the color of its stripe and the brightness of its color, so a rainbow shell has white for `a` and `b`.
+		var stripes = [SIMD3<Float>]()
 	}
 
 	enum BurstType: CaseIterable {
@@ -604,11 +620,11 @@ private extension FireworksSimulation {
 			}
 		}
 
-		static func random(using rng: inout FastRNG) -> BurstType {
-			let totalWeight = allCases.reduce(0) { $0 + $1.weight }
+		static func random(using rng: inout FastRNG, allEquallyLikely: Bool) -> BurstType {
+			let totalWeight = allCases.reduce(0) { $0 + (allEquallyLikely == true ? 1 : $1.weight) }
 			var remainingWeight = rng.float() * totalWeight
 			for type in allCases {
-				remainingWeight -= type.weight
+				remainingWeight -= (allEquallyLikely == true ? 1 : type.weight)
 				if remainingWeight <= 0 { return type }
 			}
 			return .peony
