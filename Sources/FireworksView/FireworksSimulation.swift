@@ -9,7 +9,7 @@
 import Foundation
 import simd
 
-/// Plays an endless fireworks show: it schedules the shells, moves the shells, and makes the particles of their bursts.
+/// Plays an endless fireworks show: it launches a shell every now and then, moves the shells, and makes the particles of their bursts.
 ///
 /// Only the shells, the flashes and the birth of the particles are simulated here. The particles themselves live on the GPU (see `FireworksParticleSystem`), which moves them every frame, and which spawns the sparks that they shed, the stars that they split into and the pops that they die with.
 final class FireworksSimulation {
@@ -61,16 +61,17 @@ final class FireworksSimulation {
 		return rng.uint32()
 	}
 
-	/// Launches a shell of a random type that bursts near a point, in world units. The point moves into the area where bursts look good.
-	func launchShell(towardsX x: Float, y: Float) {
-		// Taps wait while the show has many shells in the air.
-		guard shells.count < 6 else { return }
+	/// Launches a shell of a random type that bursts near a point, in world units. The point moves into the area where bursts look good. Returns whether the shell was launched, which it is not while many shells are in the air.
+	@discardableResult
+	func launchShell(towardsX x: Float, y: Float) -> Bool {
+		guard shells.count < Self.maximumShellsForTaps else { return false }
 
 		let radius = Self.referenceBurstRadius * burstScale
 		let targetX = min(max(x, 0.05 * viewUnits.x), 0.95 * viewUnits.x)
 		let targetY = min(max(y, horizon + 0.25 * (viewUnits.y - horizon)), viewUnits.y - radius * 0.5)
 		let type = BurstType.random(using: &rng)
 		launch(targetX: targetX, targetY: targetY, type: type, colors: colors(for: type))
+		return true
 	}
 
 	/// Fills `out` with one instance for every shell in the air, and returns the number of instances. The particles are drawn by the GPU.
@@ -104,7 +105,9 @@ final class FireworksSimulation {
 		return count
 	}
 
-	init() {
+	/// - Parameter colors: The colors of the stars, in linear HDR values. The show uses the colors of `Pyro` when there are none.
+	init(colors: [SIMD3<Float>] = []) {
+		customColors = colors
 		pending.reserveCapacity(1024)
 	}
 
@@ -112,18 +115,33 @@ final class FireworksSimulation {
 
 	private static let referenceBurstRadius: Float = 0.40
 
+	/// The seconds between two shells of the show. A burst stays for about two to four seconds, so this keeps two or three bursts in the sky, and never an empty sky.
+	private static let minimumLaunchInterval: Float = 1.5
+	private static let maximumLaunchInterval: Float = 2.5
+	/// The show waits with its next shell while this many shells are in the air.
+	private static let maximumShellsForShow = 2
+	/// A tap waits while this many shells are in the air.
+	private static let maximumShellsForTaps = 6
+
+	/// The colors that were given to the show, in linear HDR values. The show uses the colors of `Pyro` when there are none.
+	private let customColors: [SIMD3<Float>]
+
 	/// The particles that were born since the last frame. The GPU takes them in `writeSpawns`.
 	private var pending = [Particle]()
 	private var shells = [Shell]()
 	private var flashes = [Flash]()
-	private var schedule = [Scheduled]()
 	private var viewUnits = SIMD2<Float>(1, 2)
 	private var rng = FastRNG()
 	private var clock: Float = 0
-	private var sequence = 0
+	private var nextLaunchTime: Float = 0.4
+	private var lastLaunchXFraction: Float = 0.5
 
 	/// Makes the bursts smaller on a view that is not tall.
 	private var burstScale: Float = 1
+
+	private var hasCustomColors: Bool {
+		return customColors.isEmpty == false
+	}
 
 	/// The height that the shells start from, and that the sparks die below.
 	private let horizon: Float = -0.03
@@ -223,21 +241,21 @@ final class FireworksSimulation {
 	private func colors(for type: BurstType) -> ShellColors {
 		switch type {
 			case .willow:
-				if rng.chance(0.35) == true { return ShellColors(a: Pyro.gold, b: Pyro.gold) }
+				if hasCustomColors == false && rng.chance(0.35) == true { return ShellColors(a: Pyro.gold, b: Pyro.gold) }
 				if rng.chance(0.4) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
 				return randomColors()
 
 			case .palm:
-				return rng.chance(0.3) == true ? ShellColors(a: Pyro.gold, b: Pyro.orange) : randomColors()
+				return (hasCustomColors == false && rng.chance(0.3) == true) ? ShellColors(a: Pyro.gold, b: Pyro.orange) : randomColors()
 
 			case .glitter:
 				if rng.chance(0.5) == true { return ShellColors(a: Pyro.silver, b: Pyro.white) }
-				if rng.chance(0.4) == true { return ShellColors(a: Pyro.gold, b: Pyro.yellow) }
+				if hasCustomColors == false && rng.chance(0.4) == true { return ShellColors(a: Pyro.gold, b: Pyro.yellow) }
 				return randomColors()
 
 			case .crackle:
 				if rng.chance(0.4) == true { return ShellColors(a: Pyro.white, b: Pyro.silver) }
-				if rng.chance(0.33) == true { return ShellColors(a: Pyro.gold, b: Pyro.white) }
+				if hasCustomColors == false && rng.chance(0.33) == true { return ShellColors(a: Pyro.gold, b: Pyro.white) }
 				return randomColors()
 
 			case .peony,
@@ -249,9 +267,26 @@ final class FireworksSimulation {
 		}
 	}
 
+	/// A pair from the curated pairs of the classic colors, or a custom color with white, with itself or with another custom color.
 	private func randomColors() -> ShellColors {
-		let pair = Pyro.pairs[Int(rng.float() * Float(Pyro.pairs.count)) % Pyro.pairs.count]
-		return ShellColors(a: pair.0, b: pair.1)
+		guard customColors.isEmpty == false else {
+			let pair = Pyro.pairs[Int(rng.float() * Float(Pyro.pairs.count)) % Pyro.pairs.count]
+			return ShellColors(a: pair.0, b: pair.1)
+		}
+
+		let index = Int(rng.float() * Float(customColors.count)) % customColors.count
+		let main = customColors[index]
+		switch rng.float() {
+			case ..<0.15:
+				return ShellColors(a: main, b: main)
+
+			case ..<0.45:
+				return ShellColors(a: main, b: Pyro.white)
+
+			default:
+				let step = 1 + Int(rng.float() * Float(max(customColors.count - 1, 1)))
+				return ShellColors(a: main, b: customColors[(index + step) % customColors.count])
+		}
 	}
 
 	private func burst(at center: SIMD2<Float>, type: BurstType, colors: ShellColors, inherit: SIMD2<Float>) {
@@ -406,15 +441,30 @@ final class FireworksSimulation {
 
 	private func updateDirector(dt: Float) {
 		clock += dt
-		if schedule.isEmpty == true {
-			scheduleSequence(start: clock + (sequence == 0 ? 0.4 : rng.range(3.0, 6.0)))
+		guard clock >= nextLaunchTime else { return }
+
+		// Shells in the air, for example from taps, make the show wait a moment.
+		guard shells.count < Self.maximumShellsForShow else {
+			nextLaunchTime = clock + 0.25
+			return
 		}
-		while let next = schedule.first, next.time <= clock {
-			schedule.removeFirst()
-			let bounds = targetBounds()
-			let targetY = bounds.yMin + (bounds.yMax - bounds.yMin) * next.yFraction
-			launch(targetX: next.x, targetY: targetY, type: next.type, colors: next.colors)
+
+		// A shell never bursts next to the one before it.
+		var xFraction = rng.range(0.1, 0.9)
+		if abs(xFraction - lastLaunchXFraction) < 0.25 {
+			xFraction = (lastLaunchXFraction < 0.5 ? rng.range(lastLaunchXFraction + 0.25, 0.9) : rng.range(0.1, lastLaunchXFraction - 0.25))
 		}
+		lastLaunchXFraction = xFraction
+
+		let bounds = targetBounds()
+		let type = BurstType.random(using: &rng)
+		launch(
+			targetX: bounds.xMin + (bounds.xMax - bounds.xMin) * xFraction,
+			targetY: bounds.yMin + (bounds.yMax - bounds.yMin) * rng.range(0.05, 1.0),
+			type: type,
+			colors: colors(for: type)
+		)
+		nextLaunchTime = clock + rng.range(Self.minimumLaunchInterval, Self.maximumLaunchInterval)
 	}
 
 	private func targetBounds() -> TargetBounds {
@@ -423,71 +473,6 @@ final class FireworksSimulation {
 		let yMin = horizon + 0.50 * (viewUnits.y - horizon)
 		let yMax = max(yMin + 0.05, viewUnits.y - radius * 1.05)
 		return TargetBounds(xMin: margin, xMax: viewUnits.x - margin, yMin: yMin, yMax: yMax)
-	}
-
-	private func scheduleSequence(start: Float) {
-		sequence += 1
-		let bounds = targetBounds()
-		var time = start
-
-		func add(_ at: Float, _ xFraction: Float, _ type: BurstType, _ shellColors: ShellColors? = nil, yFraction: Float? = nil) {
-			schedule.append(Scheduled(
-				time: at,
-				x: bounds.xMin + (bounds.xMax - bounds.xMin) * min(max(xFraction, 0), 1),
-				yFraction: yFraction ?? rng.range(0.05, 1.0),
-				type: type,
-				colors: shellColors ?? colors(for: type)
-			))
-		}
-
-		if sequence % 8 == 0 {
-			// Every eighth sequence is a finale: a rolling barrage that sweeps across the sky.
-			let count = Int(rng.range(10, 14))
-			let sweepsRight = rng.chance(0.5)
-			for index in 0..<count {
-				let fraction = Float(index) / Float(count - 1)
-				let xFraction = min(max((sweepsRight == true ? fraction : 1 - fraction) + rng.range(-0.18, 0.18), 0), 1)
-				let type: BurstType = (index % 4 == 0) ? .willow : (index % 5 == 2 ? .crackle : BurstType.random(using: &rng))
-				add(time, xFraction, type)
-				time += rng.range(0.25, 0.5)
-			}
-			add(time + 0.2, 0.5, .willow, yFraction: 0.85)
-			add(time + 0.35, 0.2, .palm, yFraction: 0.6)
-			add(time + 0.35, 0.8, .palm, yFraction: 0.6)
-			return
-		}
-
-		switch rng.float() {
-			case ..<0.34:
-				// A lone shell.
-				add(time, rng.range(0.1, 0.9), BurstType.random(using: &rng))
-
-			case ..<0.58:
-				// A pair of shells.
-				let type = BurstType.random(using: &rng)
-				let shellColors = colors(for: type)
-				let xFraction = rng.range(0.1, 0.4)
-				add(time, xFraction, type, shellColors)
-				add(time + rng.range(0.4, 0.8), xFraction + rng.range(0.4, 0.55), type, shellColors)
-
-			case ..<0.84:
-				// A fan of matching shells.
-				let type = BurstType.random(using: &rng)
-				let shellColors = colors(for: type)
-				let count = Int(rng.range(2, 4))
-				for index in 0..<count {
-					add(time, Float(index) / Float(count - 1) * 0.9 + 0.05, type, shellColors, yFraction: rng.range(0.25, 1.0))
-					time += rng.range(0.3, 0.5)
-				}
-
-			default:
-				// A willow volley.
-				let shellColors = colors(for: .willow)
-				for index in 0..<3 {
-					add(time, 0.2 + Float(index) * 0.3 + rng.range(-0.05, 0.05), .willow, shellColors, yFraction: rng.range(0.4, 1.0))
-					time += rng.range(0.6, 0.9)
-				}
-		}
 	}
 }
 
@@ -646,14 +631,6 @@ private extension FireworksSimulation {
 		var color: SIMD3<Float>
 		var radius: Float
 		var decay: Float
-	}
-
-	struct Scheduled {
-		var time: Float
-		var x: Float
-		var yFraction: Float
-		var type: BurstType
-		var colors: ShellColors
 	}
 
 	/// The area in which the shells burst.

@@ -23,13 +23,20 @@ public final class FireworksView: MTKView {
 		}
 	}
 
+	/// Called when a tap on the background launched a shell, and not when the show launches one itself. A tap does nothing while many shells are in the air, and does not call this then.
+	public var manualLaunchCallback: (() -> Void)?
+
 	/// Starts compiling the shaders in the background, so a `FireworksView` can start the moment it is on screen. This is optional: a view does it itself when there is no time to do it before, and doing it again costs nothing.
 	public static func prepare() {
 		FireworksGPU.prepare()
 	}
 
 	/// The view is black and paused until the shaders are compiled, which happens once for all views, in the background.
-	public init() {
+	///
+	/// - Parameter colors: The colors of the stars, in the dark style. The show makes them glow, and skips colors that are almost black. The view uses its own classic colors when there are none.
+	public init(colors: [UIColor] = []) {
+		self.colors = colors.compactMap { SIMD3<Float>(starColor: $0) }
+
 		super.init(frame: .zero, device: nil)
 
 		isUserInteractionEnabled = false
@@ -45,13 +52,15 @@ public final class FireworksView: MTKView {
 
 	// MARK: - Privates
 
+	private let colors: [SIMD3<Float>]
+
 	/// It is `nil` until the shaders are compiled, and when the device has no Metal, and the view stays black then.
 	private var renderer: FireworksRenderer?
 
 	private func start(with gpu: FireworksGPU?) {
 		guard let gpu else { return }
 
-		renderer = FireworksRenderer(view: self, gpu: gpu)
+		renderer = FireworksRenderer(view: self, gpu: gpu, colors: colors)
 		isPaused = (window == nil || renderer == nil)
 	}
 
@@ -71,7 +80,9 @@ public final class FireworksView: MTKView {
 			return
 		}
 
-		renderer?.launchShell(at: convert(point, from: window), in: self)
+		if renderer?.launchShell(at: convert(point, from: window), in: self) == true {
+			manualLaunchCallback?()
+		}
 	}
 
 	/// Whether a view is the empty background of the screen: the view that this view is the background of, or the navigation bar, and not something on them that takes taps.
@@ -175,5 +186,25 @@ private extension FireworksView {
 		func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
 			return true
 		}
+	}
+}
+
+// MARK: -
+
+private extension SIMD3 where Scalar == Float {
+	/// A star color from a color: in linear light, with its strongest channel at 1 and brighter for hues that look dim, like blue, so that every color glows as much. It is `nil` for a color that is almost black.
+	init?(starColor color: UIColor) {
+		var red: CGFloat = 0
+		var green: CGFloat = 0
+		var blue: CGFloat = 0
+		guard color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).getRed(&red, green: &green, blue: &blue, alpha: nil) == true else { return nil }
+
+		let linear = SIMD3<Float>(Float(pow(red, 2.2)), Float(pow(green, 2.2)), Float(pow(blue, 2.2)))
+		let peak = linear.max()
+		guard peak > 0.01 else { return nil }
+
+		let normalized = linear / peak
+		let luminance = 0.2126 * normalized.x + 0.7152 * normalized.y + 0.0722 * normalized.z
+		self = normalized * (2.2 + 1.4 * (1 - luminance))
 	}
 }

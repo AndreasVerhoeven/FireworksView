@@ -13,7 +13,7 @@ import UIKit
 /// Draws the fireworks of a `FireworksSimulation` into an `MTKView`. It keeps the time and the show, and hands the frames to a `FireworksPipeline`, where the GPU does the work.
 final class FireworksRenderer: NSObject, MTKViewDelegate {
 	/// Fails when the device cannot make a command queue or the buffers.
-	init?(view: MTKView, gpu: FireworksGPU) {
+	init?(view: MTKView, gpu: FireworksGPU, colors: [SIMD3<Float>]) {
 		guard
 			let queue = gpu.device.makeCommandQueue(),
 			let pipeline = FireworksPipeline(gpu: gpu, framesInFlight: Self.framesInFlight)
@@ -23,6 +23,7 @@ final class FireworksRenderer: NSObject, MTKViewDelegate {
 
 		self.queue = queue
 		self.pipeline = pipeline
+		self.simulation = FireworksSimulation(colors: colors)
 
 		super.init()
 
@@ -34,12 +35,13 @@ final class FireworksRenderer: NSObject, MTKViewDelegate {
 		mtkView(view, drawableSizeWillChange: view.drawableSize)
 	}
 
-	/// Launches a shell that bursts near a point, in the coordinates of the view.
-	func launchShell(at point: CGPoint, in view: UIView) {
+	/// Launches a shell that bursts near a point, in the coordinates of the view. Returns whether the shell was launched.
+	@discardableResult
+	func launchShell(at point: CGPoint, in view: UIView) -> Bool {
 		let side = Float(min(view.bounds.width, view.bounds.height))
-		guard side > 0 else { return }
+		guard side > 0 else { return false }
 
-		simulation.launchShell(towardsX: Float(point.x) / side, y: Float(view.bounds.height - point.y) / side)
+		return simulation.launchShell(towardsX: Float(point.x) / side, y: Float(view.bounds.height - point.y) / side)
 	}
 
 	// MARK: MTKViewDelegate
@@ -94,7 +96,7 @@ final class FireworksRenderer: NSObject, MTKViewDelegate {
 	private let queue: MTLCommandQueue
 	private let pipeline: FireworksPipeline
 	private let inFlight = DispatchSemaphore(value: FireworksRenderer.framesInFlight)
-	private let simulation = FireworksSimulation()
+	private let simulation: FireworksSimulation
 
 	private var lastTime: CFTimeInterval = 0
 	private var elapsed: Float = 0
